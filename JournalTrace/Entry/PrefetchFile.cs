@@ -21,9 +21,13 @@ namespace JournalTrace.Entry
             if (!name.EndsWith(".pf", StringComparison.OrdinalIgnoreCase))
                 return false;
 
+            return !HasExeExtension(ImageNameFromArtifact(name));
+        }
+
+        internal static string ImageNameFromArtifact(string name)
+        {
             Match suffix = FileNameSuffix.Match(name);
-            string imageName = name.Substring(0, suffix.Success ? suffix.Index : name.Length - 3);
-            return !HasExeExtension(imageName);
+            return name.Substring(0, suffix.Success ? suffix.Index : name.Length - 3);
         }
 
         public static bool HasExeExtension(string imageName)
