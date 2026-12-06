@@ -456,9 +456,9 @@ namespace JournalTrace.Native
                 SourceInfo = (uint)Marshal.ReadInt32(ptrToUsnRecord, SRCINFO_OFFSET);
                 SecurityId = (uint)Marshal.ReadInt32(ptrToUsnRecord, SECID_OFFSET);
                 FileAttributes = (uint)Marshal.ReadInt32(ptrToUsnRecord, FA_OFFSET);
-                short fileNameLength = Marshal.ReadInt16(ptrToUsnRecord, FNL_OFFSET);
-                short fileNameOffset = Marshal.ReadInt16(ptrToUsnRecord, FNO_OFFSET);
-                Name = Marshal.PtrToStringUni(new IntPtr(ptrToUsnRecord.ToInt32() + fileNameOffset), fileNameLength / sizeof(char));
+                int fileNameLength = (ushort)Marshal.ReadInt16(ptrToUsnRecord, FNL_OFFSET);
+                int fileNameOffset = (ushort)Marshal.ReadInt16(ptrToUsnRecord, FNO_OFFSET);
+                Name = Marshal.PtrToStringUni(IntPtr.Add(ptrToUsnRecord, fileNameOffset), fileNameLength / sizeof(char));
             }
 
             public uint RecordLength { get; }

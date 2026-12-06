@@ -63,6 +63,7 @@ namespace JournalTrace.Native
                 usnRtnCode = GetVolumeSerialNumber(_driveInfo, out _volumeSerialNumber);
                 if (usnRtnCode != UsnJournalReturnCode.USN_JOURNAL_SUCCESS)
                 {
+                    Win32Api.CloseHandle(rootHandle);
                     throw new Win32Exception((int)usnRtnCode);
                 }
             }
@@ -97,6 +98,11 @@ namespace JournalTrace.Native
 
         public UsnJournalReturnCode GetUsnJournalEntries(Win32Api.USN_JOURNAL_DATA previousUsnState, UInt32 reasonMask, out List<Win32Api.UsnEntry> usnEntries, out Win32Api.USN_JOURNAL_DATA newUsnState)
         {
+            return GetUsnJournalEntries(previousUsnState, reasonMask, out usnEntries, out newUsnState, null);
+        }
+
+        internal UsnJournalReturnCode GetUsnJournalEntries(Win32Api.USN_JOURNAL_DATA previousUsnState, UInt32 reasonMask, out List<Win32Api.UsnEntry> usnEntries, out Win32Api.USN_JOURNAL_DATA newUsnState, Predicate<Win32Api.UsnEntry> include)
+        {
             DateTime startTime = DateTime.Now;
             usnEntries = new List<Win32Api.UsnEntry>();
             newUsnState = new Win32Api.USN_JOURNAL_DATA();
@@ -128,8 +134,6 @@ namespace JournalTrace.Native
                         Win32Api.ZeroMemory(rujdBuffer, sizeRujd);
                         Marshal.StructureToPtr(rujd, rujdBuffer, true);
 
-                        Win32Api.UsnEntry usnEntry = null;
-
                         while (bReadMore)
                         {
                             bool bRtn = Win32Api.DeviceIoControl(
@@ -143,19 +147,47 @@ namespace JournalTrace.Native
                                 IntPtr.Zero);
                             if (bRtn)
                             {
-                                IntPtr pUsnRecord = new IntPtr(pbData.ToInt32() + sizeof(UInt64));
-                                while (outBytesReturned > 60)   // while there are at least one entry in the usn journal
+                                if (outBytesReturned < sizeof(long))
                                 {
-                                    usnEntry = new Win32Api.UsnEntry(pUsnRecord);
+                                    usnRtnCode = UsnJournalReturnCode.ERROR_INVALID_DATA;
+                                    break;
+                                }
+                                for (int offset = sizeof(long); offset < outBytesReturned;)
+                                {
+                                    long remaining = outBytesReturned - offset;
+                                    IntPtr record = IntPtr.Add(pbData, offset);
+                                    int length = remaining >= 8 ? Marshal.ReadInt32(record) : 0;
+                                    if (length < 8 || length > remaining)
+                                    {
+                                        usnRtnCode = UsnJournalReturnCode.ERROR_INVALID_DATA;
+                                        bReadMore = false;
+                                        break;
+                                    }
+                                    offset += length;
+                                    if (Marshal.ReadInt16(record, 4) != 2)
+                                        continue;
+                                    if (length < 60)
+                                    {
+                                        usnRtnCode = UsnJournalReturnCode.ERROR_INVALID_DATA;
+                                        bReadMore = false;
+                                        break;
+                                    }
+                                    int nameLength = (ushort)Marshal.ReadInt16(record, 56);
+                                    int nameOffset = (ushort)Marshal.ReadInt16(record, 58);
+                                    if (nameOffset < 60 || nameOffset > length || nameLength > length - nameOffset || (nameLength & 1) != 0)
+                                    {
+                                        usnRtnCode = UsnJournalReturnCode.ERROR_INVALID_DATA;
+                                        bReadMore = false;
+                                        break;
+                                    }
+                                    var usnEntry = new Win32Api.UsnEntry(record);
                                     if (usnEntry.USN >= newUsnState.NextUsn)
                                     {
                                         bReadMore = false;
                                         break;
                                     }
-                                    usnEntries.Add(usnEntry);
-
-                                    pUsnRecord = new IntPtr(pUsnRecord.ToInt32() + usnEntry.RecordLength);
-                                    outBytesReturned -= usnEntry.RecordLength;
+                                    if (include == null || include(usnEntry))
+                                        usnEntries.Add(usnEntry);
                                 }
                             }
                             else
@@ -173,11 +205,12 @@ namespace JournalTrace.Native
                             }
 
                             Int64 nextUsn = Marshal.ReadInt64(pbData, 0);
-                            if (nextUsn >= newUsnState.NextUsn)
+                            if (nextUsn >= newUsnState.NextUsn || nextUsn <= rujd.StartUsn)
                             {
                                 break;
                             }
                             Marshal.WriteInt64(rujdBuffer, nextUsn);
+                            rujd.StartUsn = nextUsn;
                         }
 
                         Marshal.FreeHGlobal(rujdBuffer);
