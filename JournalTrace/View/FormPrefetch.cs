@@ -2,10 +2,11 @@ using JournalTrace.Entry;
 using JournalTrace.Native;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Drawing;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace JournalTrace.View
@@ -15,11 +16,8 @@ namespace JournalTrace.View
         private static readonly string SystemPrefetchFolder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Prefetch");
 
-        private readonly Button systemFolder = new Button { Text = "Папка Windows", AutoSize = true };
-        private readonly Button openFolder = new Button { Text = "Выбрать папку…", AutoSize = true };
-        private readonly Button openFiles = new Button { Text = "Открыть .pf…", AutoSize = true };
-        private readonly Label status = new Label { AutoSize = true, Dock = DockStyle.Fill };
-        private readonly ContextMenuStrip fileMenu = new ContextMenuStrip();
+        private readonly Button scanButton = new Button { Text = "Scan", AutoSize = true };
+        private readonly Label status = new Label { AutoSize = true, Dock = DockStyle.Fill, Visible = false };
         private readonly DataGridView results = new DataGridView
         {
             Dock = DockStyle.Fill,
@@ -40,13 +38,13 @@ namespace JournalTrace.View
             Font = SystemFonts.MessageBoxFont;
 
             var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-            actions.Controls.AddRange(new Control[] { systemFolder, openFolder, openFiles });
+            actions.Controls.Add(scanButton);
             results.Columns.Add("image", "Имя программы");
             results.Columns.Add(new DataGridViewTextBoxColumn
             {
-                Name = "date",
-                HeaderText = "Date",
-                ToolTipText = "Последний запуск по местному времени",
+                Name = "usnDate",
+                HeaderText = "Дата события USN",
+                ToolTipText = "Время изменения файла .pf по местному времени",
                 ValueType = typeof(DateTime),
                 SortMode = DataGridViewColumnSortMode.Automatic,
                 MinimumWidth = 145,
@@ -56,16 +54,8 @@ namespace JournalTrace.View
                     NullValue = "—"
                 }
             });
+            results.Columns.Add("usnAction", "Событие USN");
             results.MultiSelect = false;
-            results.ContextMenuStrip = fileMenu;
-            results.CellMouseDown += SelectContextRow;
-            fileMenu.Opening += (sender, args) =>
-            {
-                var entry = results.CurrentRow?.Tag as PrefetchRow;
-                args.Cancel = entry == null;
-                if (entry != null)
-                    FillFileMenu(entry);
-            };
 
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(10), ColumnCount = 1, RowCount = 3 };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -73,184 +63,111 @@ namespace JournalTrace.View
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             status.Padding = new Padding(0, 8, 0, 0);
-            status.Text = "Выберите папку или файлы .pf.";
             layout.Controls.Add(actions, 0, 0);
             layout.Controls.Add(results, 0, 1);
             layout.Controls.Add(status, 0, 2);
             Controls.Add(layout);
 
-            systemFolder.Click += async (sender, args) => await LoadAsync(() => Directory.EnumerateFiles(SystemPrefetchFolder));
-            openFolder.Click += async (sender, args) =>
-            {
-                using (var dialog = new FolderBrowserDialog { ShowNewFolderButton = false })
-                    if (dialog.ShowDialog(this) == DialogResult.OK)
-                    {
-                        string folder = dialog.SelectedPath;
-                        await LoadAsync(() => Directory.EnumerateFiles(folder));
-                    }
-            };
-            openFiles.Click += async (sender, args) =>
-            {
-                using (var dialog = new OpenFileDialog { Filter = "Windows Prefetch (*.pf)|*.pf", Multiselect = true })
-                    if (dialog.ShowDialog(this) == DialogResult.OK)
-                    {
-                        string[] files = dialog.FileNames;
-                        await LoadAsync(() => files);
-                    }
-            };
+            scanButton.Click += async (sender, args) => await LoadResultsAsync();
         }
 
-        private async System.Threading.Tasks.Task LoadAsync(Func<IEnumerable<string>> getPaths)
+        private async Task LoadResultsAsync()
         {
-            openFolder.Enabled = openFiles.Enabled = systemFolder.Enabled = false;
+            scanButton.Enabled = false;
             results.Rows.Clear();
             status.Hide();
             try
             {
-                var scan = await System.Threading.Tasks.Task.Run(() => ReadFiles(getPaths()));
-                if (IsDisposed)
-                    return;
-                foreach (PrefetchRow row in scan.Rows)
-                {
-                    int index = results.Rows.Add(row.Image, row.LastRun);
-                    results.Rows[index].Tag = row;
-                }
-                status.Text = scan.HadReadErrors ? "Не удалось прочитать некоторые файлы .pf." : "";
-                status.Visible = scan.HadReadErrors;
+                var rows = await Task.Run(ReadJournal);
+                if (!IsDisposed)
+                    foreach (PrefetchRow row in rows)
+                        results.Rows.Add(row.Image, row.UsnDate, row.UsnAction);
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is Win32Exception)
             {
                 if (!IsDisposed)
                 {
-                    status.Text = "Не удалось открыть папку. " + ex.Message;
+                    status.Text = "Не удалось прочитать журнал USN. " + ex.Message;
                     status.Show();
                 }
             }
             finally
             {
                 if (!IsDisposed)
-                    openFolder.Enabled = openFiles.Enabled = systemFolder.Enabled = true;
+                    scanButton.Enabled = true;
             }
         }
 
-        protected override void Dispose(bool disposing)
+        private static List<PrefetchRow> ReadJournal()
         {
-            if (disposing)
-                fileMenu.Dispose();
-            base.Dispose(disposing);
-        }
-
-        private void SelectContextRow(object sender, DataGridViewCellMouseEventArgs e)
-        {
-            if (e.Button == MouseButtons.Right && e.RowIndex >= 0 && e.ColumnIndex >= 0)
-                results.CurrentCell = results.Rows[e.RowIndex].Cells[e.ColumnIndex];
-        }
-
-        private void FillFileMenu(PrefetchRow row)
-        {
-            while (fileMenu.Items.Count > 0)
-                fileMenu.Items[0].Dispose();
-
-            var paths = row.ImagePaths
-                .Select(recorded =>
-                {
-                    string local = PrefetchPath.ToExplorerPath(recorded);
-                    return new { Display = local ?? recorded, Local = local };
-                })
-                .GroupBy(path => path.Display, StringComparer.OrdinalIgnoreCase)
-                .Select(group => group.First())
-                .ToArray();
-
-            if (paths.Length == 0)
-                fileMenu.Items.Add(new ToolStripMenuItem("В .pf нет пути к исходному файлу") { Enabled = false });
-            else if (paths.Length == 1)
+            ulong folderId = unchecked((ulong)FileID.GetFileSystemId(SystemPrefetchFolder));
+            var drive = new DriveInfo(Path.GetPathRoot(SystemPrefetchFolder));
+            using (var journal = new NtfsUsnJournal(drive))
             {
-                var path = paths[0];
-                fileMenu.Items.Add(CopyPathItem(path.Display, path.Display));
-                fileMenu.Items.Add(RevealItem("Показать файл в Проводнике", path.Local));
-            }
-            else
-            {
-                foreach (var path in paths)
-                {
-                    var item = new ToolStripMenuItem(path.Display.Replace("&", "&&")) { ToolTipText = path.Display };
-                    item.DropDownItems.Add(RevealItem("Показать файл в Проводнике", path.Local));
-                    item.DropDownItems.Add(CopyPathItem("Копировать путь", path.Display));
-                    fileMenu.Items.Add(item);
-                }
+                var state = new Win32Api.USN_JOURNAL_DATA();
+                var code = journal.GetUsnJournalState(ref state);
+                if (code != NtfsUsnJournal.UsnJournalReturnCode.USN_JOURNAL_SUCCESS)
+                    throw new Win32Exception((int)code);
+                const uint mask = Win32Api.USN_REASON_FILE_CREATE | Win32Api.USN_REASON_FILE_DELETE |
+                    Win32Api.USN_REASON_RENAME_OLD_NAME | Win32Api.USN_REASON_RENAME_NEW_NAME |
+                    Win32Api.USN_REASON_DATA_OVERWRITE | Win32Api.USN_REASON_DATA_EXTEND |
+                    Win32Api.USN_REASON_DATA_TRUNCATION | Win32Api.USN_REASON_BASIC_INFO_CHANGE;
+                code = journal.GetUsnJournalEntries(state, mask, out var entries, out _,
+                    entry => IsPrefetchJournalRecord(entry, folderId));
+                if (code != NtfsUsnJournal.UsnJournalReturnCode.USN_JOURNAL_SUCCESS)
+                    throw new Win32Exception((int)code);
+                return ReadJournalRows(entries, folderId);
             }
         }
 
-        private ToolStripMenuItem CopyPathItem(string label, string path)
+        private static bool IsPrefetchJournalRecord(Win32Api.UsnEntry entry, ulong folderId)
         {
-            var item = new ToolStripMenuItem(label.Replace("&", "&&")) { ToolTipText = "Скопировать путь" };
-            item.Click += (sender, args) =>
-            {
-                try
-                {
-                    Clipboard.SetText(path);
-                }
-                catch (ExternalException)
-                {
-                    MessageBox.Show(this, "Не удалось скопировать путь.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
-            };
-            return item;
+            return entry.IsFile && entry.ParentFileReferenceNumber == folderId &&
+                PrefetchFile.IsCandidateName(entry.Name) &&
+                PrefetchFile.ImageNameFromArtifact(entry.Name).Length > 0;
         }
 
-        private ToolStripMenuItem RevealItem(string label, string path)
+        private static List<PrefetchRow> ReadJournalRows(IEnumerable<Win32Api.UsnEntry> entries, ulong folderId)
         {
-            var item = new ToolStripMenuItem(label) { Enabled = File.Exists(path) };
-            if (!item.Enabled)
-                item.Text += " (файл недоступен)";
-            item.Click += (sender, args) =>
+            var latest = new Dictionary<string, Win32Api.UsnEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in entries)
             {
-                if (!PrefetchPath.TrySelectInExplorer(path))
-                    MessageBox.Show(this, "Не удалось показать файл в Проводнике.", Text,
-                        MessageBoxButtons.OK, MessageBoxIcon.Information);
-            };
-            return item;
-        }
-
-        private static ScanResult ReadFiles(IEnumerable<string> paths)
-        {
-            var scan = new ScanResult();
-            foreach (string path in paths)
-            {
-                if (!path.EndsWith(".pf", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                try
-                {
-                    string image = PrefetchFile.ReadImageName(path, out DateTime? lastRun, out string[] imagePaths);
-                    if (!PrefetchFile.HasExeExtension(image) && PrefetchFile.IsCandidateName(Path.GetFileName(path)))
-                        scan.Rows.Add(new PrefetchRow(image, lastRun, imagePaths));
-                }
-                catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException)
-                {
-                    scan.HadReadErrors = true;
-                }
+                if (IsPrefetchJournalRecord(entry, folderId) &&
+                    (!latest.TryGetValue(entry.Name, out var previous) || entry.USN > previous.USN))
+                    latest[entry.Name] = entry;
             }
-            return scan;
+
+            return latest.Values.OrderByDescending(entry => entry.USN)
+                .Select(entry => new PrefetchRow(PrefetchFile.ImageNameFromArtifact(entry.Name),
+                    DateTime.FromFileTimeUtc(entry.TimeStamp).ToLocalTime(), DescribeJournalEvent(entry.Reason)))
+                .ToList();
         }
 
-        private sealed class ScanResult
+        private static string DescribeJournalEvent(uint reason)
         {
-            public readonly List<PrefetchRow> Rows = new List<PrefetchRow>();
-            public bool HadReadErrors;
+            if ((reason & Win32Api.USN_REASON_FILE_DELETE) != 0)
+                return "Удаление";
+            if ((reason & Win32Api.USN_REASON_RENAME_NEW_NAME) != 0)
+                return "Переименование (новое имя)";
+            if ((reason & Win32Api.USN_REASON_RENAME_OLD_NAME) != 0)
+                return "Переименование (старое имя)";
+            if ((reason & Win32Api.USN_REASON_FILE_CREATE) != 0)
+                return "Создание";
+            return "Изменение";
         }
 
         private sealed class PrefetchRow
         {
-            public PrefetchRow(string image, DateTime? lastRun, string[] imagePaths)
+            public PrefetchRow(string image, DateTime usnDate, string usnAction)
             {
                 Image = image;
-                LastRun = lastRun;
-                ImagePaths = imagePaths;
+                UsnDate = usnDate;
+                UsnAction = usnAction;
             }
 
             public string Image { get; }
-            public DateTime? LastRun { get; }
-            public string[] ImagePaths { get; }
+            public DateTime UsnDate { get; }
+            public string UsnAction { get; }
         }
     }
 }
